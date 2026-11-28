@@ -4,6 +4,7 @@ import android.content.ContentResolver;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.pdf.PdfDocument;
 
@@ -22,15 +23,47 @@ final class PdfWriter {
         try {
             for (int i = 0; i < pages.size(); i++) {
                 PhotoPage item = pages.get(i);
-                Bitmap decoded = ImageTools.decode(resolver, item.uri, 3508);
-                Bitmap bitmap = null;
+                // Decode from the original URI, never from the small editor/preview bitmap.
+                // Crop and rotate on the PDF canvas so there is no second full-size bitmap.
+                Bitmap bitmap = ImageTools.decodeForPdf(resolver, item.uri, item.filter != 0);
                 try {
-                    bitmap = ImageTools.edited(decoded, item);
-                    boolean landscape = bitmap.getWidth() > bitmap.getHeight();
+                    int x = Math.min(bitmap.getWidth() - 1, Math.max(0,
+                            Math.round(item.left * bitmap.getWidth())));
+                    int y = Math.min(bitmap.getHeight() - 1, Math.max(0,
+                            Math.round(item.top * bitmap.getHeight())));
+                    int r = Math.min(bitmap.getWidth(), Math.max(x + 1,
+                            Math.round(item.right * bitmap.getWidth())));
+                    int b = Math.min(bitmap.getHeight(), Math.max(y + 1,
+                            Math.round(item.bottom * bitmap.getHeight())));
+                    Rect crop = new Rect(x, y, r, b);
+                    if (item.filter != 0) {
+                        // PDF canvases do not support Paint color filters reliably.
+                        // Apply the filter at the decoded image's pixel resolution first.
+                        Bitmap filtered = Bitmap.createBitmap(crop.width(), crop.height(),
+                                Bitmap.Config.ARGB_8888);
+                        try {
+                            Canvas filterCanvas = new Canvas(filtered);
+                            filterCanvas.drawColor(Color.WHITE);
+                            filterCanvas.drawBitmap(bitmap, crop,
+                                    new RectF(0, 0, crop.width(), crop.height()),
+                                    ImageTools.paint(item.filter));
+                        } catch (RuntimeException e) {
+                            filtered.recycle();
+                            throw e;
+                        }
+                        bitmap.recycle();
+                        bitmap = filtered;
+                        crop.set(0, 0, bitmap.getWidth(), bitmap.getHeight());
+                    }
+                    int rotation = ((item.rotation % 360) + 360) % 360;
+                    boolean sideways = rotation == 90 || rotation == 270;
+                    int photoW = sideways ? crop.height() : crop.width();
+                    int photoH = sideways ? crop.width() : crop.height();
+                    boolean landscape = photoW > photoH;
                     int width, height;
                     if (pageSize == 2) {
                         width = 595;
-                        height = Math.max(1, Math.round(width * bitmap.getHeight() / (float) bitmap.getWidth()));
+                        height = Math.max(1, Math.round(width * photoH / (float) photoW));
                     } else {
                         width = pageSize == 0 ? 595 : 612;
                         height = pageSize == 0 ? 842 : 792;
@@ -43,15 +76,20 @@ final class PdfWriter {
                     canvas.drawColor(Color.WHITE);
                     float availableW = width - inset * 2f;
                     float availableH = height - inset * 2f;
-                    float scale = Math.min(availableW / bitmap.getWidth(), availableH / bitmap.getHeight());
-                    float w = bitmap.getWidth() * scale, h = bitmap.getHeight() * scale;
+                    float scale = Math.min(availableW / photoW, availableH / photoH);
+                    float w = photoW * scale, h = photoH * scale;
                     float left = (width - w) / 2f, top = (height - h) / 2f;
-                    canvas.drawBitmap(bitmap, null, new RectF(left, top, left + w, top + h),
-                            ImageTools.paint(item.filter));
+                    canvas.save();
+                    canvas.translate(left + w / 2f, top + h / 2f);
+                    canvas.rotate(rotation);
+                    float sourceW = crop.width() * scale, sourceH = crop.height() * scale;
+                    canvas.drawBitmap(bitmap, crop,
+                            new RectF(-sourceW / 2f, -sourceH / 2f, sourceW / 2f, sourceH / 2f),
+                            ImageTools.paint(0));
+                    canvas.restore();
                     document.finishPage(pdfPage);
                 } finally {
-                    if (bitmap != null && bitmap != decoded) bitmap.recycle();
-                    decoded.recycle();
+                    bitmap.recycle();
                 }
             }
             try (FileOutputStream stream = new FileOutputStream(output)) {
