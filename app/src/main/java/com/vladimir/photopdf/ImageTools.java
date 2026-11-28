@@ -31,6 +31,28 @@ final class ImageTools {
         }
     }
 
+    // The PDF has its own decode budget; UI thumbnails must never limit output quality.
+    // One bitmap at a time, with a size limit based on the app's memory allowance.
+    static Bitmap decodeForPdf(ContentResolver resolver, Uri uri, boolean filtered) throws IOException {
+        long memory = Runtime.getRuntime().maxMemory();
+        long regularBudget = Math.max(12_000_000L, Math.min(24_000_000L, memory / 12L));
+        final long pixelBudget = filtered ? Math.min(regularBudget,
+                Math.max(8_000_000L, Math.min(12_000_000L, memory / 24L))) : regularBudget;
+        ImageDecoder.Source source = ImageDecoder.createSource(resolver, uri);
+        try {
+            return ImageDecoder.decodeBitmap(source, (decoder, info, src) -> {
+                int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                double scale = Math.min(1d, Math.sqrt(pixelBudget / ((double) w * h)));
+                scale = Math.min(scale, Math.min(1d, 8000d / Math.max(w, h)));
+                if (scale < 1d) decoder.setTargetSize(Math.max(1, (int) Math.floor(w * scale)),
+                        Math.max(1, (int) Math.floor(h * scale)));
+                decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+            });
+        } catch (ImageDecoder.DecodeException e) {
+            throw new IOException("Не удалось открыть изображение", e);
+        }
+    }
+
     static Bitmap edited(Bitmap source, PhotoPage page) {
         int x = Math.min(source.getWidth() - 1, Math.max(0, Math.round(page.left * source.getWidth())));
         int y = Math.min(source.getHeight() - 1, Math.max(0, Math.round(page.top * source.getHeight())));
